@@ -1,0 +1,393 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: freeswitch-config
+  namespace: voip
+data:
+  # -------------------------------------------------------
+  # Top-level entry point
+  # -------------------------------------------------------
+  freeswitch.xml: |
+    <document type="freeswitch/xml">
+      <X-PRE-PROCESS cmd="include" data="/etc/freeswitch/vars.xml"/>
+
+      <section name="configuration" description="Various Configuration">
+        <X-PRE-PROCESS cmd="include" data="/etc/freeswitch/autoload_configs/*.xml"/>
+      </section>
+
+      <section name="dialplan" description="Dialplan">
+        <X-PRE-PROCESS cmd="include" data="/etc/freeswitch/dialplan/*.xml"/>
+      </section>
+
+      <section name="directory" description="User Directory">
+        <X-PRE-PROCESS cmd="include" data="/etc/freeswitch/directory/*.xml"/>
+      </section>
+    </document>
+
+  # -------------------------------------------------------
+  # vars.xml
+  # -------------------------------------------------------
+  vars.xml: |
+    <include>
+      <X-PRE-PROCESS cmd="set" data="domain=voip.lab"/>
+      <X-PRE-PROCESS cmd="set" data="domain_name=voip.lab"/>
+      <X-PRE-PROCESS cmd="set" data="internal_sip_port=5080"/>
+      <X-PRE-PROCESS cmd="set" data="rtp_start_port=16384"/>
+      <X-PRE-PROCESS cmd="set" data="rtp_end_port=32768"/>
+      <X-PRE-PROCESS cmd="set" data="global_codec_prefs=OPUS,G722,PCMU,PCMA"/>
+      <X-PRE-PROCESS cmd="set" data="outbound_codec_prefs=OPUS,G722,PCMU,PCMA"/>
+      <X-PRE-PROCESS cmd="set" data="hold_music=local_stream://moh"/>
+      <X-PRE-PROCESS cmd="set" data="default_language=en"/>
+      <X-PRE-PROCESS cmd="set" data="sound_prefix=/usr/share/freeswitch/sounds/en/us/callie"/>
+    </include>
+
+  # -------------------------------------------------------
+  # autoload_configs/modules.conf.xml
+  # Minimal module set — only what we actually need.
+  # -------------------------------------------------------
+  modules.conf.xml: |
+    <configuration name="modules.conf" description="Modules">
+      <modules>
+        <!-- Loggers first — so we get output even if later modules fail -->
+        <load module="mod_console"/>
+        <load module="mod_logfile"/>
+
+        <!-- Event socket — MUST be early so fs_cli can connect for probes -->
+        <load module="mod_event_socket"/>
+
+        <!-- Core essentials -->
+        <load module="mod_commands"/>
+        <load module="mod_dptools"/>
+        <load module="mod_expr"/>
+        <load module="mod_dialplan_xml"/>
+
+        <!-- SIP — the whole point of this deployment -->
+        <load module="mod_sofia"/>
+
+        <!-- Tone stream: pure in-process tone generation, no external libs needed -->
+        <load module="mod_tone_stream"/>
+
+        <!-- OPUS codec -->
+        <load module="mod_opus"/>
+
+        <!--
+          INTENTIONALLY OMITTED (may be absent or cause crashes in safarov image):
+            mod_sndfile      - requires libsndfile.so, may not be present
+            mod_native_file  - may be absent
+            mod_local_stream - crashes if sound path /usr/share/freeswitch/sounds/music/8000 missing
+            mod_cdr_csv      - requires writable cdr-csv subdir
+            mod_hash         - not needed for basic bridging
+            mod_esf          - not needed
+        -->
+      </modules>
+    </configuration>
+
+  # -------------------------------------------------------
+  # autoload_configs/acl.conf.xml
+  # -------------------------------------------------------
+  acl.conf.xml: |
+    <configuration name="acl.conf" description="Network ACL">
+      <network-lists>
+        <!-- Allow all RFC1918 — appropriate for a LAN lab -->
+        <list name="kamailio-acl" default="deny">
+          <node type="allow" cidr="127.0.0.0/8"/>
+          <node type="allow" cidr="10.0.0.0/8"/>
+          <node type="allow" cidr="172.16.0.0/12"/>
+          <node type="allow" cidr="192.168.0.0/16"/>
+        </list>
+        <list name="loopback.auto" default="allow">
+          <node type="allow" cidr="127.0.0.0/8"/>
+        </list>
+        <list name="localnet.auto" default="allow">
+          <node type="allow" cidr="10.0.0.0/8"/>
+          <node type="allow" cidr="172.16.0.0/12"/>
+          <node type="allow" cidr="192.168.0.0/16"/>
+        </list>
+      </network-lists>
+    </configuration>
+
+  # -------------------------------------------------------
+  # autoload_configs/sofia.conf.xml
+  # Global Sofia-SIP settings.
+  # -------------------------------------------------------
+  sofia.conf.xml: |
+    <configuration name="sofia.conf" description="Sofia SIP">
+      <global-settings>
+        <param name="log-level" value="0"/>
+        <param name="auto-restart" value="true"/>
+        <param name="debug-presence" value="0"/>
+      </global-settings>
+      <profiles>
+        <X-PRE-PROCESS cmd="include" data="/etc/freeswitch/sip_profiles/*.xml"/>
+      </profiles>
+    </configuration>
+
+  # -------------------------------------------------------
+  # autoload_configs/console.conf.xml
+  # -------------------------------------------------------
+  console.conf.xml: |
+    <configuration name="console.conf" description="Console Logger">
+      <mappings>
+        <map name="all" value="debug,info,notice,warning,err,crit,alert"/>
+      </mappings>
+      <settings>
+        <param name="colorize" value="true"/>
+        <param name="loglevel" value="info"/>
+      </settings>
+    </configuration>
+
+  # -------------------------------------------------------
+  # autoload_configs/logfile.conf.xml
+  # -------------------------------------------------------
+  logfile.conf.xml: |
+    <configuration name="logfile.conf" description="File Logger">
+      <settings>
+        <param name="rotate-on-hup" value="true"/>
+      </settings>
+      <profiles>
+        <profile name="default">
+          <settings>
+            <param name="logfile" value="/var/log/freeswitch/freeswitch.log"/>
+            <param name="rollover" value="10485760"/>
+            <param name="maximum-rotate" value="5"/>
+          </settings>
+          <mappings>
+            <map name="all" value="debug,info,notice,warning,err,crit,alert"/>
+          </mappings>
+        </profile>
+      </profiles>
+    </configuration>
+
+  # -------------------------------------------------------
+  # autoload_configs/switch.conf.xml — core switch params
+  # -------------------------------------------------------
+  switch.conf.xml: |
+    <configuration name="switch.conf" description="Core Configuration">
+      <settings>
+        <param name="max-sessions" value="1000"/>
+        <param name="sessions-per-second" value="30"/>
+        <param name="loglevel" value="debug"/>
+        <param name="log-level" value="0"/>
+        <param name="rtp-start-port" value="16384"/>
+        <param name="rtp-end-port" value="32768"/>
+        <!-- Disable built-in STUN — LAN lab -->
+        <param name="stun-enabled" value="false"/>
+        <param name="stun-auto-disable" value="true"/>
+        <param name="core-db-pre-trans-execute" value="PRAGMA journal_mode=WAL;"/>
+      </settings>
+    </configuration>
+
+  # -------------------------------------------------------
+  # autoload_configs/event_socket.conf.xml
+  # fs_cli connects via ESL — needed for liveness probe
+  # -------------------------------------------------------
+  event_socket.conf.xml: |
+    <configuration name="event_socket.conf" description="Socket Client">
+      <settings>
+        <param name="nat-map" value="false"/>
+        <!-- Bind only to loopback — fs_cli is local -->
+        <param name="listen-ip" value="0.0.0.0"/>
+        <param name="listen-port" value="8021"/>
+        <param name="password" value="ClueCon"/>
+        <param name="apply-inbound-acl" value="loopback.auto"/>
+      </settings>
+    </configuration>
+
+  # -------------------------------------------------------
+  # autoload_configs/local_stream.conf.xml — hold music
+  # -------------------------------------------------------
+  local_stream.conf.xml: |
+    <configuration name="local_stream.conf" description="Stream Files from Local Filesystem">
+    </configuration>
+
+  # -------------------------------------------------------
+  # autoload_configs/cdr_csv.conf.xml
+  # -------------------------------------------------------
+  cdr_csv.conf.xml: |
+    <configuration name="cdr_csv.conf" description="CDR CSV Format">
+      <settings>
+        <param name="default-template" value="default"/>
+        <param name="rotate-on-hup" value="true"/>
+      </settings>
+    </configuration>
+
+  # -------------------------------------------------------
+  # sip_profiles/internal.xml
+  # Listens on 5080. Accepts calls from Kamailio only.
+  # Auth disabled — Kamailio is trusted.
+  # -------------------------------------------------------
+  internal.xml: |
+    <profile name="internal">
+      <aliases></aliases>
+      <gateways></gateways>
+      <domains>
+        <domain name="voip.lab" alias="true" parse="true"/>
+      </domains>
+      <settings>
+        <param name="sip-ip" value="0.0.0.0"/>
+        <param name="sip-port" value="$${internal_sip_port}"/>
+
+        <!-- RTP: bind to all, advertise real IP via 'auto' -->
+        <param name="rtp-ip" value="0.0.0.0"/>
+        <param name="ext-rtp-ip" value="auto-nat"/>
+        <param name="ext-sip-ip" value="auto-nat"/>
+
+        <param name="rtp-start-port" value="$${rtp_start_port}"/>
+        <param name="rtp-end-port" value="$${rtp_end_port}"/>
+
+        <!-- Disable STUN for LAN -->
+        <param name="stun-enabled" value="false"/>
+        <param name="stun-auto-disable" value="true"/>
+
+        <param name="context" value="default"/>
+        <param name="dialplan" value="XML"/>
+
+        <param name="codec-prefs" value="$${global_codec_prefs}"/>
+        <param name="inbound-codec-negotiation" value="generous"/>
+        <param name="codec-fallback" value="PCMU"/>
+
+        <!-- Trust Kamailio — no SIP auth on this profile -->
+        <param name="auth-calls" value="false"/>
+        <param name="auth-all-packets" value="false"/>
+        <param name="accept-blind-reg" value="false"/>
+
+        <!-- Only accept from RFC1918 (where Kamailio lives) -->
+        <param name="apply-inbound-acl" value="kamailio-acl"/>
+
+        <param name="manage-presence" value="false"/>
+        <param name="record-route" value="false"/>
+        <param name="disable-tcp" value="false"/>
+        <param name="tls" value="false"/>
+
+        <param name="inbound-bypass-media" value="false"/>
+
+        <!-- SIP trace: set true to debug call flow -->
+        <param name="sip-trace" value="false"/>
+      </settings>
+    </profile>
+
+  # -------------------------------------------------------
+  # dialplan/default.xml
+  # -------------------------------------------------------
+  default.xml: |
+    <include>
+      <context name="default">
+
+        <!-- Echo test -->
+        <extension name="echo_test">
+          <condition field="destination_number" expression="^9196$">
+            <action application="answer"/>
+            <action application="echo"/>
+          </condition>
+        </extension>
+
+        <!-- Tone test -->
+        <extension name="tone_test">
+          <condition field="destination_number" expression="^9197$">
+            <action application="answer"/>
+            <action application="playback" data="tone_stream://%(250,0,350,440);loops=5"/>
+          </condition>
+        </extension>
+
+        <!--
+          Extension bridge 1001-1099:
+          FS receives the INVITE from Kamailio for e.g. 1002.
+          FS bridges back out through its internal profile to Kamailio,
+          which resolves 1002's registered contact and delivers the call.
+        -->
+        <extension name="local_extensions">
+          <condition field="destination_number" expression="^(10[0-9]{2})$">
+            <action application="set" data="call_timeout=30"/>
+            <action application="set" data="ringback=${us-ring}"/>
+            <action application="bridge" data="sofia/internal/$1@kamailio-service.voip.svc.cluster.local:5060"/>
+          </condition>
+        </extension>
+
+        <!-- Catch-all -->
+        <extension name="unmatched">
+          <condition field="destination_number" expression="^(.*)$">
+            <action application="respond" data="404 Not Found"/>
+          </condition>
+        </extension>
+
+      </context>
+    </include>
+
+  # -------------------------------------------------------
+  # directory/default.xml
+  # -------------------------------------------------------
+  directory_default.xml: |
+    <include>
+      <domain name="voip.lab">
+        <params>
+          <param name="dial-string" value="{presence_id=${dialed_user}@${dialed_domain}}${sofia_contact(*/${dialed_user}@${dialed_domain})}"/>
+        </params>
+        <groups>
+          <group name="default">
+            <users>
+              <X-PRE-PROCESS cmd="include" data="/etc/freeswitch/directory/default/*.xml"/>
+            </users>
+          </group>
+        </groups>
+      </domain>
+    </include>
+
+  # -------------------------------------------------------
+  # directory/default/1001.xml
+  # -------------------------------------------------------
+  1001.xml: |
+    <include>
+      <user id="1001">
+        <params>
+          <param name="password" value="pass1001"/>
+        </params>
+        <variables>
+          <variable name="toll_allow" value="local"/>
+          <variable name="accountcode" value="1001"/>
+          <variable name="user_context" value="default"/>
+          <variable name="effective_caller_id_name" value="Extension 1001"/>
+          <variable name="effective_caller_id_number" value="1001"/>
+        </variables>
+      </user>
+    </include>
+
+  # -------------------------------------------------------
+  # directory/default/1002.xml
+  # -------------------------------------------------------
+  1002.xml: |
+    <include>
+      <user id="1002">
+        <params>
+          <param name="password" value="pass1002"/>
+        </params>
+        <variables>
+          <variable name="toll_allow" value="local"/>
+          <variable name="accountcode" value="1002"/>
+          <variable name="user_context" value="default"/>
+          <variable name="effective_caller_id_name" value="Extension 1002"/>
+          <variable name="effective_caller_id_number" value="1002"/>
+        </variables>
+      </user>
+    </include>
+
+  # -------------------------------------------------------
+  # opus.conf.xml
+  # -------------------------------------------------------
+
+  opus.conf.xml: |
+    <configuration name="opus.conf" description="OPUS Codec">
+      <settings>
+        <!--
+          Minimal opus config — without this file mod_opus logs an error
+          on startup but still loads. With it, startup is clean.
+        -->
+        <param name="use-vbr" value="1"/>
+        <param name="complexity" value="10"/>
+        <param name="maxaveragebitrate" value="0"/>
+        <param name="maxplaybackrate" value="48000"/>
+        <param name="packet-loss-percent" value="0"/>
+        <param name="keep-fec-enabled" value="1"/>
+        <param name="use-dtx" value="0"/>
+        <param name="asymmetric-sample-rates" value="0"/>
+      </settings>
+    </configuration>

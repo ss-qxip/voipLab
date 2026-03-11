@@ -1,0 +1,19 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: voip
+
+# Resources applied in order
+resources:
+  - namespace.yaml
+  - kamailio-cm.yaml
+  - freeswitch-cm.yaml
+  - freeswitch-svc.yaml
+  - freeswitch-deploy.yaml
+  - kamailio-svc.yaml
+  - kamailio-deploy.yaml
+
+# Optional: add a common label to all resources
+commonLabels:
+  project: voip-lab
+  environment: homelab

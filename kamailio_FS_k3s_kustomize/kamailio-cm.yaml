@@ -1,0 +1,303 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kamailio-config
+  namespace: voip
+data:
+  kamailio.cfg: |
+    #!KAMAILIO
+    ##
+    ## Kamailio SIP Registrar + Proxy + Dispatcher (Load Balancer to FreeSWITCH)
+    ## Extensions: 1001, 1002 | Auth: HTTP Digest (htable-based subscriber list)
+    ## FreeSWITCH target: freeswitch-service.voip.svc.cluster.local:5080
+    ##
+
+    ####### Global Parameters #######
+
+    debug=2
+    log_stderror=no
+    log_facility=LOG_LOCAL0
+    fork=yes
+    children=4
+
+    # Listen on all interfaces; k3s hostNetwork pod will bind to node IP
+    listen=udp:0.0.0.0:5060
+    listen=tcp:0.0.0.0:5060
+
+    # SIP domain — must match what softphones put in the To/From domain
+    mhomed=1
+    auto_aliases=no
+
+    ####### Modules Section #######
+
+    loadmodule "kex.so"
+    loadmodule "corex.so"
+    loadmodule "tm.so"
+    loadmodule "tmx.so"
+    loadmodule "sl.so"
+    loadmodule "rr.so"
+    loadmodule "pv.so"
+    loadmodule "maxfwd.so"
+    loadmodule "usrloc.so"
+    loadmodule "registrar.so"
+    loadmodule "textops.so"
+    loadmodule "siputils.so"
+    loadmodule "xlog.so"
+    loadmodule "sanity.so"
+    loadmodule "ctl.so"
+    loadmodule "cfg_rpc.so"
+    loadmodule "auth.so"
+    loadmodule "htable.so"
+    loadmodule "dispatcher.so"
+    loadmodule "nathelper.so"
+    loadmodule "rtpproxy.so"
+
+    ####### Module Parameters #######
+
+    # --- ctl: put socket in our writable tmpfs so kamcmd can find it ---
+    modparam("ctl", "binrpc", "unix:/run/kamailio/kamailio.ctl")
+
+    # ---------- TM ----------
+    modparam("tm", "failure_reply_mode", 3)
+    modparam("tm", "fr_timer", 30000)
+    modparam("tm", "fr_inv_timer", 120000)
+
+    # ---------- RR ----------
+    # enable double Record-Route for handling transport changes
+    modparam("rr", "enable_full_lr", 1)
+
+    # ---------- usrloc: in-memory location table ----------
+    modparam("usrloc", "db_mode", 0)
+    modparam("usrloc", "nat_bflag", 6)
+
+    # ---------- registrar ----------
+    modparam("registrar", "method_filtering", 1)
+    modparam("registrar", "max_expires", 3600)
+    modparam("registrar", "min_expires", 60)
+    modparam("registrar", "default_expires", 300)
+
+    # ---------- htable: subscriber credentials ----------
+    # Format stored: "username:password"
+    # We pre-populate with 1001/pass1001 and 1002/pass1002
+    modparam("htable", "htable", "subscriber=>size=8;autoexpire=0;")
+
+    # ---------- auth ----------
+    modparam("auth", "nonce_expire", 300)
+
+    # ---------- dispatcher ----------
+    # Load balancing to FreeSWITCH. List 1 = primary FS pool.
+    modparam("dispatcher", "list_file", "/etc/kamailio/dispatcher.list")
+    modparam("dispatcher", "flags", 2)          # use weight-based selection
+    modparam("dispatcher", "dst_avp", "$avp(ds_dst)")
+    modparam("dispatcher", "grp_avp", "$avp(ds_grp)")
+    modparam("dispatcher", "cnt_avp", "$avp(ds_cnt)")
+    modparam("dispatcher", "hash_pvar", "$rU")   # hash on Request-URI user (extension)
+    modparam("dispatcher", "ping_interval", 10)
+
+    # ---------- nathelper ----------
+    modparam("nathelper", "natping_interval", 30)
+    modparam("nathelper", "ping_nated_only", 1)
+    modparam("nathelper", "sipping_bflag", 7)
+    modparam("nathelper", "received_avp", "$avp(rcv)")
+
+    # ---------- rtpproxy (optional; comment out if not running rtpproxy) ----------
+    # For bare-metal k3s with hostNetwork on FS, RTP usually flows directly.
+    # Uncomment if you add rtpproxy/rtpengine sidecar.
+    # modparam("rtpproxy", "rtpproxy_sock", "udp:127.0.0.1:7722")
+
+    ####### Routing Logic #######
+
+    request_route {
+
+        # ---- Sanity checks ----
+        if (!mf_process_maxfwd_header(10)) {
+            sl_send_reply("483", "Too Many Hops");
+            exit;
+        }
+
+        if (!sanity_check("1511", "7")) {
+            xlog("L_WARN", "Malformed SIP message from $si:$sp\n");
+            exit;
+        }
+
+        # ---- Handle retransmissions ----
+        if (!is_method("ACK")) {
+            if (t_precheck_trans()) {
+                t_check_trans();
+                exit;
+            }
+            t_check_trans();
+        }
+
+        # ---- Record-Route for in-dialog routing ----
+        if (!is_method("REGISTER|MESSAGE")) {
+            record_route();
+        }
+
+        # ---- NAT detection (LAN lab; mark if behind NAT) ----
+        if (nat_uac_test("19")) {
+            if (is_method("REGISTER")) {
+                fix_nated_register();
+            } else {
+                fix_nated_contact();
+            }
+            setbflag(6);  # nat_bflag
+        }
+
+        # ---- Handle CANCEL early ----
+        if (is_method("CANCEL")) {
+            if (t_check_trans()) {
+                t_relay();
+            }
+            exit;
+        }
+
+        # ---- Handle ACK for non-2xx (statefully handled by TM) ----
+        if (is_method("ACK")) {
+            if (t_check_trans()) {
+                t_relay();
+                exit;
+            }
+            exit;
+        }
+
+        # ---- Route to specific handlers ----
+        if (is_method("REGISTER")) {
+            route(REGISTER);
+            exit;
+        }
+
+        if (is_method("INVITE|SUBSCRIBE|MESSAGE|OPTIONS")) {
+            route(AUTH_CHECK);
+        }
+
+        if (is_method("INVITE")) {
+            route(INVITE_HANDLER);
+            exit;
+        }
+
+        if (is_method("OPTIONS")) {
+            sl_send_reply("200", "OK");
+            exit;
+        }
+
+        # Fall-through: relay in-dialog requests
+        route(RELAY);
+    }
+
+    # -------------------------------------------------------
+    # REGISTER handler
+    # -------------------------------------------------------
+    route[REGISTER] {
+        # Authenticate the REGISTER
+        route(AUTH_CHECK);
+
+        if (!save("location")) {
+            sl_reply_error();
+        }
+        xlog("L_INFO", "REGISTERED: $fu AoR=$tU contact=$ct expires=$re\n");
+        exit;
+    }
+
+    # -------------------------------------------------------
+    # Auth using htable + pv_auth_check
+    # pv_auth_check(realm, hash_pv, flags, checks)
+    #   flags=0 => plain password stored in htable (FS computes HA1 internally)
+    #   We store HA1 precomputed, so use auth_check with ha1=1 flag
+    # -------------------------------------------------------
+    route[AUTH_CHECK] {
+        if (is_method("REGISTER")) {
+            if (!www_authorize("voip.lab", "$sht(subscriber=>$au)")) {
+                www_challenge("voip.lab", "0");
+                exit;
+            }
+        } else {
+            if (!proxy_authorize("voip.lab", "$sht(subscriber=>$au)")) {
+                proxy_challenge("voip.lab", "0");
+                exit;
+            }
+        }
+        consume_credentials();
+    }
+
+    # -------------------------------------------------------
+    # INVITE handler — proxy to FreeSWITCH via dispatcher
+    # -------------------------------------------------------
+    route[INVITE_HANDLER] {
+        xlog("L_INFO", "INVITE from $fu to $ru — dispatching to FreeSWITCH\n");
+
+        # Lookup callee location (so FreeSWITCH knows the registered contact)
+        # We pass the full call to FreeSWITCH; FS will handle bridging.
+
+        if (!ds_select_dst("1", "4")) {
+            # No FreeSWITCH available
+            sl_send_reply("503", "Service Unavailable - No Media Server");
+            exit;
+        }
+
+        # Mark transaction for failure routing
+        t_on_failure("FS_FAILURE");
+
+        route(RELAY);
+    }
+
+    # -------------------------------------------------------
+    # Relay route — stateful forwarding
+    # -------------------------------------------------------
+    route[RELAY] {
+        if (!t_relay()) {
+            sl_reply_error();
+        }
+        exit;
+    }
+
+    # -------------------------------------------------------
+    # Failure route — try next FreeSWITCH in pool if first fails
+    # -------------------------------------------------------
+    failure_route[FS_FAILURE] {
+        if (t_is_canceled()) {
+            exit;
+        }
+
+        if (t_check_status("503") || t_check_status("408")) {
+            if (ds_next_dst()) {
+                route(RELAY);
+                exit;
+            }
+        }
+
+        sl_send_reply("500", "All Media Servers Unavailable");
+    }
+
+    # -------------------------------------------------------
+    # Reply route — handle NAT for SDP in replies
+    # -------------------------------------------------------
+    reply_route {
+        if (nat_uac_test("1")) {
+            fix_nated_contact();
+        }
+    }
+
+    ####### Event Routes #######
+
+    event_route[htable:mod-init] {
+        # Pre-populate subscriber table with HA1 hashed passwords
+        # HA1 = MD5(username:realm:password)
+        # 1001:voip.lab:pass1001 => use kamailio's kamutils or precompute
+        # Precomputed HA1 values (MD5):
+        #   echo -n "1001:voip.lab:pass1001" | md5sum => 8f93b384d7e0925d5a3b62d5a3c8b5e2  (example)
+        # IMPORTANT: Replace these with values from:
+        #   echo -n "USERNAME:voip.lab:PASSWORD" | md5sum
+
+        # Store HA1 hashes (format required by pv_auth_check with mode=1)
+        $sht(subscriber=>1001) = "8f93b384d7e0925d5a3b62d5a3c8b5e2";
+        $sht(subscriber=>1002) = "a3d2c1b4e5f6789012345678901234ab";
+        xlog("L_INFO", "Subscriber table initialized with 1001 and 1002\n");
+    }
+  
+  dispatcher.list: |
+    # Dispatcher list for FreeSWITCH pool
+    # Format: setid destination flags priority weight attrs
+    # setid=1, FreeSWITCH on port 5080
+    # 'freeswitch-service' resolves inside the voip namespace
+    1 sip:freeswitch-service.voip.svc.cluster.local:5080 0 10 10

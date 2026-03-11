@@ -1,0 +1,132 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kamailio
+  namespace: voip
+  labels:
+    app: kamailio
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: kamailio
+  template:
+    metadata:
+      labels:
+        app: kamailio
+    spec:
+      # hostNetwork is critical on k3s bare-metal:
+      # Softphones on the LAN send SIP directly to the node IP:5060.
+      # Without hostNetwork, NodePort adds a layer of NAT that breaks SIP Contact headers.
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet   # keep cluster DNS resolution with hostNetwork
+      
+      initContainers:
+        # Compute real HA1 hashes at startup so we don't ship hardcoded example values.
+        # This writes a Kamailio cfg snippet that overwrites the placeholder htable init.
+        - name: gen-ha1
+          image: alpine:3.19
+          command:
+            - sh
+            - -c
+            - |
+              apk add --no-cache openssl > /dev/null 2>&1
+              HA1_1001=$(printf "1001:voip.lab:pass1001" | md5sum | cut -d' ' -f1)
+              HA1_1002=$(printf "1002:voip.lab:pass1002" | md5sum | cut -d' ' -f1)
+              echo "Computed HA1 for 1001: $HA1_1001"
+              echo "Computed HA1 for 1002: $HA1_1002"
+              # Write a shell-sourceable env file for the main container
+              echo "HA1_1001=$HA1_1001" > /ha1/credentials
+              echo "HA1_1002=$HA1_1002" >> /ha1/credentials
+          volumeMounts:
+            - name: ha1-data
+              mountPath: /ha1
+
+      containers:
+        - name: kamailio
+          image: ghcr.io/kamailio/kamailio:6.0.1-bookworm
+          imagePullPolicy: IfNotPresent
+          
+          command:
+            - sh
+            - -c
+            - |
+              set -e
+              # Source computed HA1 values and patch the config
+              . /ha1/credentials
+              mkdir -p /run/kamailio
+              cp /cm/kamailio.cfg /run/kamailio/kamailio.cfg
+              cp /cm/dispatcher.list /run/kamailio/dispatcher.list
+
+              sed -i "s/8f93b384d7e0925d5a3b62d5a3c8b5e2/$HA1_1001/" /etc/kamailio/kamailio.cfg
+              sed -i "s/a3d2c1b4e5f6789012345678901234ab/$HA1_1002/" /etc/kamailio/kamailio.cfg
+
+              exec kamailio -f /etc/kamailio/kamailio.cfg -DD -E
+          
+          ports:
+            - name: sip-udp
+              containerPort: 5060
+              protocol: UDP
+            - name: sip-tcp
+              containerPort: 5060
+              protocol: TCP
+
+          volumeMounts:
+            - name: kamailio-cfg
+              mountPath: /cm
+            - name: kamailio-run
+              mountPath: /run/kamailio
+            - name: ha1-data
+              mountPath: /ha1
+
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "500m"
+              memory: "256Mi"
+
+          livenessProbe:
+            exec:
+              command:
+                - /bin/bash
+                - -c
+                - |
+                  exec 3<>/dev/tcp/127.0.0.1/5060
+                  printf 'OPTIONS sip:127.0.0.1 SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:55060;branch=z9hG4bKlive\r\nFrom: <sip:probe@127.0.0.1>;tag=live\r\nTo: <sip:probe@127.0.0.1>\r\nCall-ID: liveness@127.0.0.1\r\nCSeq: 1 OPTIONS\r\nMax-Forwards: 1\r\nContent-Length: 0\r\n\r\n' >&3
+                  read -t3 response <&3
+                  exec 3>&-
+                  echo "$response" | grep -q "SIP/2.0"
+            initialDelaySeconds: 10
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+
+          readinessProbe:
+            exec:
+              command:
+                - /bin/bash
+                - -c
+                - |
+                  exec 3<>/dev/tcp/127.0.0.1/5060
+                  printf 'OPTIONS sip:127.0.0.1 SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:55060;branch=z9hG4bKready\r\nFrom: <sip:probe@127.0.0.1>;tag=ready\r\nTo: <sip:probe@127.0.0.1>\r\nCall-ID: readiness@127.0.0.1\r\nCSeq: 1 OPTIONS\r\nMax-Forwards: 1\r\nContent-Length: 0\r\n\r\n' >&3
+                  read -t3 response <&3
+                  exec 3>&-
+                  echo "$response" | grep -q "SIP/2.0"
+            initialDelaySeconds: 8
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 3
+
+      volumes:
+        - name: kamailio-cfg
+          configMap:
+            name: kamailio-config
+        - name: ha1-data
+          emptyDir: {}
+        - name: kamailio-run
+          emptyDir:
+            medium: Memory
+
+      restartPolicy: Always

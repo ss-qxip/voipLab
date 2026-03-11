@@ -1,0 +1,25 @@
+# NOTE: With hostNetwork: true on the pod, Kamailio is already bound
+# to the node's physical IP on port 5060. This Service provides:
+#   1. A stable cluster-internal DNS name for other pods
+#   2. Health-check integration
+# Softphones on the LAN should point to the NODE IP:5060 directly.
+apiVersion: v1
+kind: Service
+metadata:
+  name: kamailio-service
+  namespace: voip
+  labels:
+    app: kamailio
+spec:
+  selector:
+    app: kamailio
+  type: ClusterIP
+  ports:
+    - name: sip-udp
+      port: 5060
+      targetPort: 5060
+      protocol: UDP
+    - name: sip-tcp
+      port: 5060
+      targetPort: 5060
+      protocol: TCP

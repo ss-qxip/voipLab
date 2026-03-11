@@ -1,0 +1,22 @@
+# ClusterIP service so Kamailio can reach FS via DNS.
+# RTP does NOT go through this service — it goes via hostNetwork directly.
+apiVersion: v1
+kind: Service
+metadata:
+  name: freeswitch-service
+  namespace: voip
+  labels:
+    app: freeswitch
+spec:
+  selector:
+    app: freeswitch
+  type: ClusterIP
+  ports:
+    - name: sip-udp
+      port: 5080
+      targetPort: 5080
+      protocol: UDP
+    - name: sip-tcp
+      port: 5080
+      targetPort: 5080
+      protocol: TCP

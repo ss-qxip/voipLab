@@ -1,0 +1,169 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: freeswitch
+  namespace: voip
+  labels:
+    app: freeswitch
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: freeswitch
+  template:
+    metadata:
+      labels:
+        app: freeswitch
+    spec:
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+
+      initContainers:
+        - name: config-init
+          image: busybox:1.36
+          command:
+            - sh
+            - -c
+            - |
+              set -e
+              echo "=== Building FreeSWITCH config tree ==="
+
+              mkdir -p /etc/freeswitch/autoload_configs
+              mkdir -p /etc/freeswitch/sip_profiles
+              mkdir -p /etc/freeswitch/dialplan
+              mkdir -p /etc/freeswitch/directory/default
+
+              # Top-level
+              cp /cm/freeswitch.xml  /etc/freeswitch/freeswitch.xml
+              cp /cm/vars.xml        /etc/freeswitch/vars.xml
+
+              # autoload_configs
+              cp /cm/modules.conf.xml       /etc/freeswitch/autoload_configs/modules.conf.xml
+              cp /cm/acl.conf.xml           /etc/freeswitch/autoload_configs/acl.conf.xml
+              cp /cm/sofia.conf.xml         /etc/freeswitch/autoload_configs/sofia.conf.xml
+              cp /cm/console.conf.xml       /etc/freeswitch/autoload_configs/console.conf.xml
+              cp /cm/logfile.conf.xml       /etc/freeswitch/autoload_configs/logfile.conf.xml
+              cp /cm/switch.conf.xml        /etc/freeswitch/autoload_configs/switch.conf.xml
+              cp /cm/event_socket.conf.xml  /etc/freeswitch/autoload_configs/event_socket.conf.xml
+              cp /cm/local_stream.conf.xml  /etc/freeswitch/autoload_configs/local_stream.conf.xml
+              cp /cm/cdr_csv.conf.xml       /etc/freeswitch/autoload_configs/cdr_csv.conf.xml
+              cp /cm/opus.conf.xml          /etc/freeswitch/autoload_configs/opus.conf.xml
+
+              # SIP profile
+              cp /cm/internal.xml  /etc/freeswitch/sip_profiles/internal.xml
+
+              # Dialplan
+              cp /cm/default.xml  /etc/freeswitch/dialplan/default.xml
+
+              # Directory
+              cp /cm/directory_default.xml  /etc/freeswitch/directory/default.xml
+              cp /cm/1001.xml               /etc/freeswitch/directory/default/1001.xml
+              cp /cm/1002.xml               /etc/freeswitch/directory/default/1002.xml
+
+              # Create DB directory with correct layout expected by safarov image
+              mkdir -p /var/lib/freeswitch/db
+              mkdir -p /var/lib/freeswitch/recordings
+              mkdir -p /var/lib/freeswitch/storage
+              mkdir -p /var/lib/freeswitch/cache
+              mkdir -p /var/log/freeswitch
+
+              rm -f /var/lib/freeswitch/db/core.db
+              rm -f /var/lib/freeswitch/db/*.db
+
+              echo "=== Config tree complete ==="
+              find /etc/freeswitch -type f | sort
+
+          volumeMounts:
+            - name: freeswitch-cfg-cm
+              mountPath: /cm
+              readOnly: true
+            - name: freeswitch-etc
+              mountPath: /etc/freeswitch
+            - name: freeswitch-db
+              mountPath: /var/lib/freeswitch
+            - name: freeswitch-log
+              mountPath: /var/log/freeswitch
+
+      containers:
+        - name: freeswitch
+          image: safarov/freeswitch:latest
+          imagePullPolicy: IfNotPresent
+
+          command:
+            - sh
+            - -c
+            - |
+              echo "=== FreeSWITCH config tree ==="
+              find /etc/freeswitch -type f | sort
+              echo "=== Starting FreeSWITCH ==="
+              exec freeswitch -nf -nonat -nosql
+
+          ports:
+            - name: sip-udp
+              containerPort: 5080
+              protocol: UDP
+            - name: sip-tcp
+              containerPort: 5080
+              protocol: TCP
+            - name: esl
+              containerPort: 8021
+              protocol: TCP
+
+          volumeMounts:
+            - name: freeswitch-etc
+              mountPath: /etc/freeswitch
+            - name: freeswitch-db
+              mountPath: /var/lib/freeswitch
+            - name: freeswitch-log
+              mountPath: /var/log/freeswitch
+
+          resources:
+            requests:
+              cpu: "200m"
+              memory: "256Mi"
+            limits:
+              cpu: "1000m"
+              memory: "512Mi"
+
+          startupProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - "echo '' | nc -w1 127.0.0.1 8021"
+            initialDelaySeconds: 30
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 18   # 18 x 5s = 90s max startup window
+
+
+          livenessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - "echo '' | nc -w1 127.0.0.1 8021"
+            initialDelaySeconds: 45
+            periodSeconds: 30
+            failureThreshold: 5
+
+          readinessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - "echo '' | nc -w1 127.0.0.1 8021"
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            failureThreshold: 3
+
+      volumes:
+        - name: freeswitch-cfg-cm
+          configMap:
+            name: freeswitch-config
+        - name: freeswitch-etc
+          emptyDir: {}
+        - name: freeswitch-db
+          emptyDir: {}
+        - name: freeswitch-log
+          emptyDir: {}
